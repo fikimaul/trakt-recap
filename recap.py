@@ -1150,7 +1150,12 @@ def render(data):
     col_w = (BW - 3 * 16) // 4
 
     active_days = data.get("active_days", 0)
-    daily_min = data["total_minutes"] // active_days if active_days > 0 else 0
+    # Daily average is spread across ALL days in the period, not just active days
+    if data.get("is_yearly"):
+        period_days = 366 if calendar.isleap(data["year"]) else 365
+    else:
+        period_days = calendar.monthrange(data["year"], data["month"])[1]
+    daily_min = data["total_minutes"] // period_days if period_days > 0 else 0
     if daily_min >= 60:
         h = daily_min // 60
         m = daily_min % 60
