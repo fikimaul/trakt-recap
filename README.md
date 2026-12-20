@@ -47,6 +47,7 @@ trakt-recap/
 ├── README.md                 # Project documentation
 ├── requirements.txt          # Python dependencies
 ├── recap.py                  # Main CLI infographic generator script
+├── backdrop_collage.py       # Backdrop collage generator (movie/episode backdrops)
 ├── assets/                   # Sample report previews for documentation
 │   ├── sample-monthly.png
 │   └── sample-yearly.png
@@ -180,6 +181,32 @@ python recap.py --period=2026 -u moviefreak
 # TRAKT_USERNAME=johndoe
 ```
 
+### 4. Backdrop Collage
+
+Create a grid collage from TMDB backdrops. Movies use their movie backdrop, while shows contribute one image per episode (the episode still, with the show backdrop as fallback). Every tile is cropped with a 16:9 cover fit.
+
+```bash
+# 10x10 collage from all watch history, repeating images to fill empty cells
+python backdrop_collage.py --size=10x10 --repeat=t
+
+# 4x4 collage for a specific period, without repeating
+python backdrop_collage.py -p 2026-10 -s 4x4 -r f
+
+# Custom canvas width and output path
+python backdrop_collage.py -p 2026 --width=2560 -o output/collage-2026.png
+```
+
+| Option | Description |
+| :--- | :--- |
+| `--size`, `-s` | Grid size `COLSxROWS` (default `10x10`) |
+| `--repeat`, `-r` | `t` repeats images from #1 when there are fewer images than cells; `f` leaves the remaining cells empty (default `f`) |
+| `--width`, `-w` | Output canvas width in pixels (default `1920`; height follows from 16:9 tiles) |
+| `--period`, `-p` | `YYYY` or `YYYY-MM`; omit to use the entire watch history |
+| `--output`, `-o` | Custom output PNG path |
+| `--refresh` | Retry titles previously cached as having no backdrop |
+
+Output defaults to `output/collage-<period>-<COLSxROWS>.png` (for example `output/collage-2026-10-10x10-repeat.png`).
+
 ---
 
 ## Output Files
@@ -187,6 +214,7 @@ python recap.py --period=2026 -u moviefreak
 Rendered infographics are automatically saved into the **`output/`** directory:
 - **Monthly**: `output/recap-YYYY-MM.png` (e.g., `output/recap-2026-10.png`)
 - **Yearly**: `output/recap-YYYY.png` (e.g., `output/recap-2026.png`)
+- **Backdrop Collage**: `output/collage-<period>-<COLSxROWS>.png` (e.g., `output/collage-2026-10-10x10-repeat.png`)
 
 Temporary render files are automatically cleaned up once processing completes.
 
