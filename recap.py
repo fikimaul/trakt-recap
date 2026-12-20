@@ -212,7 +212,11 @@ def sync_tmdb_runtimes(movies_to_check, episodes_to_check):
         seen_m.add(mid)
         smid = str(mid)
         need_rt = smid not in cache["movies"] or not cache["movies"][smid].get("runtime")
-        need_meta = smid not in cache.get("meta_movies", {}) or "studios" not in cache["meta_movies"][smid]
+        need_meta = (
+            smid not in cache.get("meta_movies", {})
+            or "studios" not in cache["meta_movies"][smid]
+            or "release_date" not in cache["meta_movies"][smid]
+        )
         if need_rt or need_meta:
             movies_to_fetch.append((mid, smid, m.get("title", "")))
 
@@ -241,6 +245,7 @@ def sync_tmdb_runtimes(movies_to_check, episodes_to_check):
                         "writers": writers,
                         "countries": orig_c,
                         "studios": studios,
+                        "release_date": d.get("release_date") or "",
                     }
                     changed = True
         except Exception:
@@ -260,7 +265,11 @@ def sync_tmdb_runtimes(movies_to_check, episodes_to_check):
         ekey = f"{ssid}-s{s}e{ep}"
         if ekey not in seen_e:
             seen_e.add(ekey)
-            if ekey not in cache["episodes"] or not cache["episodes"][ekey].get("runtime"):
+            if (
+                ekey not in cache["episodes"]
+                or not cache["episodes"][ekey].get("runtime")
+                or "air_date" not in cache["episodes"][ekey]
+            ):
                 episodes_to_fetch.append((sid, s, ep, ssid, ekey, e.get("show_title", "")))
 
         need_show_avg = ssid not in cache["show_avg"]
@@ -278,7 +287,7 @@ def sync_tmdb_runtimes(movies_to_check, episodes_to_check):
                 d = json.loads(resp.read().decode())
                 rt = d.get("runtime") or 0
                 with lock:
-                    cache["episodes"][ekey] = {"show": title, "runtime": rt}
+                    cache["episodes"][ekey] = {"show": title, "runtime": rt, "air_date": d.get("air_date") or ""}
                     changed = True
         except Exception:
             pass
@@ -599,10 +608,36 @@ def gather(year, month=None, username=None):
         for p in s_people:
             creator_counter[p] += 1
 
+    # 3. Release-year distribution
+    #    Movies: release date (YYYY-MM-DD) from TMDB, one count per unique title.
+    #    Shows: air year of every watched episode.
+    release_counter = Counter()
+    seen_rel = set()
+    for m in movies:
+        t = m["movie"]["title"]
+        if t in seen_rel:
+            continue
+        seen_rel.add(t)
+        mid = str(m["movie"]["ids"].get("tmdb"))
+        rd = meta_m.get(mid, {}).get("release_date") or ""
+        yr = rd[:4] if len(rd) >= 4 else (str(m["movie"].get("year")) if m["movie"].get("year") else "")
+        if yr:
+            release_counter[yr] += 1
+
+    for e in eps:
+        sid = str(e["show"]["ids"].get("tmdb"))
+        s, ep = e["episode"]["season"], e["episode"]["number"]
+        k = f"{sid}-s{s}e{ep}"
+        ad = tc.get("episodes", {}).get(k, {}).get("air_date") or ""
+        yr = ad[:4] if len(ad) >= 4 else (str(e["show"].get("year")) if e["show"].get("year") else "")
+        if yr:
+            release_counter[yr] += 1
+
     top_genres = genre_counter.most_common(5)
     top_countries = country_counter.most_common(5)
     top_studios = studio_counter.most_common(5)
     top_creators = creator_counter.most_common(5)
+    top_release_years = release_counter.most_common(5)
 
     peak_month = None
     if is_yearly and by_month_counts:
@@ -662,6 +697,7 @@ def gather(year, month=None, username=None):
         "top_countries": top_countries,
         "top_studios": top_studios,
         "top_creators": top_creators,
+        "top_release_years": top_release_years,
         "peak_month": peak_month,
         "by_day_minutes": by_day_minutes,
         "by_day_counts": by_day_counts,
@@ -1184,30 +1220,24 @@ def render(data):
                fill=(255, 255, 255, 255) if bg_col == CORAL_TRANSPARENT else (20, 20, 20, 255))
 
     m_colors = [CORAL_TRANSPARENT, YELLOW_TRANSPARENT, CYAN_TRANSPARENT, LIME_TRANSPARENT, PURPLE_TRANSPARENT]
-    pill_w = 98
-    pill_x0 = W - M - 24 - pill_w
-    c_badge_w = 46
-    c_badge_x = pill_x0 - c_badge_w - 10
-    rw_badge_w = 46
-    rw_badge_x = c_badge_x - rw_badge_w - 8
-    max_label_w = c_badge_x - (M + 68) - 12
 
     if is_yearly:
         strip_y = grid_y + grid_h + 24
         strip_h = 66
         mov_y = strip_y + strip_h + 24
         mov_h = 340
-        shows_y = mov_y + mov_h + 24
-        shows_h = 340
-        bottom_y = shows_y + shows_h + 24
+        creators_y = mov_y + mov_h + 24
+        creators_h = 340
+        bottom_y = creators_y + creators_h + 24
         bottom_h = 340
     else:
         chart_box_y = grid_y + grid_h + 24
         chart_box_h = 384
         mov_y = chart_box_y + chart_box_h + 24
         mov_h = 340
-        shows_y = mov_y + mov_h + 24
-        shows_h = 340
+        creators_y = None
+        bottom_y = mov_y + mov_h + 24
+        bottom_h = 340
 
     # 5. DAILY WATCHED MINUTES (Monthly Mode Only)
     if not is_yearly:
@@ -1333,180 +1363,266 @@ def render(data):
             d.text((p_bx0 + pw // 2, cy), p_text, font=f_pill, fill=BLACK, anchor="mm")
             cur_rx = p_bx0 - 10
 
-    # 6. TOP MOVIES (Fixed 5 Slots, Rank on Left, Runtime on Right)
+    # 6. TOP MOVIES & TOP TV SHOWS (Merged card, two columns)
     m_box = [M, mov_y, W - M, mov_y + mov_h]
     draw_brutal_box(d, m_box, fill=WHITE_TRANSPARENT, outline=BLACK, width=BORDER,
                     shadow_offset=(8, 8), radius=16)
 
-    d.text((M + 24, mov_y + 20), "TOP MOVIES",
-           font=get_font("impact", 30), fill=BLACK)
+    inner_x0 = M + 24
+    inner_x1 = W - M - 24
+    col_gap = 20
+    col_w = (inner_x1 - inner_x0 - col_gap) // 2
+    mov_cx0 = inner_x0
+    mov_cx1 = inner_x0 + col_w
+    shw_cx0 = mov_cx1 + col_gap
+    shw_cx1 = inner_x1
+    div_x = (mov_cx1 + shw_cx0) // 2
+
+    d.text((mov_cx0, mov_y + 16), "TOP MOVIES",
+           font=get_font("impact", 26), fill=BLACK)
+    d.text((shw_cx0, mov_y + 16), "TOP TV SHOWS",
+           font=get_font("impact", 26), fill=BLACK)
+    d.line([(div_x, mov_y + 14), (div_x, mov_y + mov_h - 14)], fill=BLACK, width=2)
 
     top_m = data["top_movies"][:5]
-    m_row_start = mov_y + 64
-    m_row_h = 52
-
-    for i in range(5):
-        mry = m_row_start + i * m_row_h
-        if i < len(top_m):
-            m_title, m_runtime, m_rate, m_yr, m_mid = top_m[i]
-
-            # Rewatch status (watched more than once across ALL data)
-            rw_count = data.get("rewatch_counts", {}).get(m_title, 0)
-
-            # 1. Rank Badge (Left)
-            badge_box = [M + 24, mry, M + 24 + 32, mry + 32]
-            draw_brutal_box(d, badge_box, fill=m_colors[i], outline=BLACK, width=2,
-                            shadow_offset=(2, 2), radius=6)
-            d.text((M + 40, mry + 16), str(i + 1), font=get_font("impact", 20), fill=BLACK, anchor="mm")
-
-            # 2. Movie Title + (Year)
-            label = f"{m_title} ({m_yr})" if m_yr else m_title
-            f_lbl = get_font("arialb", 22)
-            lbl_w_limit = (rw_badge_x - (M + 68) - 12) if rw_count > 1 else max_label_w
-            lbl_disp = truncate_text(d, label, f_lbl, lbl_w_limit)
-            d.text((M + 68, mry + 3), lbl_disp, font=f_lbl, fill=BLACK)
-
-            # 3. Rewatch Badge (circular arrow icon)
-            if rw_count > 1:
-                draw_rewatch_badge(d, rw_badge_x, mry, rw_badge_x + rw_badge_w, mry + 34)
-
-            # 4. Origin Country Code Badge (if available)
-            tc_meta_m = data.get("tc", {}).get("meta_movies", {})
-            m_countries = tc_meta_m.get(str(m_mid), {}).get("countries", [])
-            m_ccode = m_countries[0].upper() if m_countries and m_countries[0] else ""
-            if m_ccode:
-                c_pill_box = [c_badge_x, mry, c_badge_x + c_badge_w, mry + 34]
-                draw_brutal_box(d, c_pill_box, fill=WHITE_TRANSPARENT, outline=BLACK, width=2,
-                                shadow_offset=(3, 3), radius=8)
-                d.text((c_badge_x + c_badge_w // 2, mry + 17), m_ccode,
-                       font=get_font("impact", 18), fill=BLACK, anchor="mm")
-
-            # 5. Total Runtime (Right Pill)
-            h = m_runtime // 60
-            rem_m = m_runtime % 60
-            runtime_str = f"{h}h {rem_m:02d}m"
-            pill_box = [pill_x0, mry, pill_x0 + pill_w, mry + 34]
-            draw_brutal_box(d, pill_box, fill=m_colors[i], outline=BLACK, width=2,
-                            shadow_offset=(3, 3), radius=8)
-            d.text((pill_x0 + pill_w // 2, mry + 17), runtime_str,
-                   font=get_font("impact", 21), fill=BLACK, anchor="mm")
-
-            # Divider line between movies
-            if i < 4 and i < len(top_m) - 1:
-                d.line([(M + 24, mry + 44), (W - M - 24, mry + 44)], fill=GRAY_BAR, width=2)
-
-    # 7. TOP TV SHOWS (Fixed 5 Slots, Rank on Left, Runtime on Right)
-    s_box = [M, shows_y, W - M, shows_y + shows_h]
-    draw_brutal_box(d, s_box, fill=WHITE_TRANSPARENT, outline=BLACK, width=BORDER,
-                    shadow_offset=(8, 8), radius=16)
-
-    d.text((M + 24, shows_y + 20), "TOP TV SHOWS",
-           font=get_font("impact", 30), fill=BLACK)
-
     top_shows = data["top_shows"][:5]
-    row_start_y = shows_y + 64
-    row_height = 52
-    colors = m_colors
+    row_start = mov_y + 58
+    row_h = 52
+    bh = 28
+    runtime_w = 82
+    country_w = 40
+    rw_w = 26
+    f_lbl = get_font("arialb", 19)
 
+    def draw_rank_badge(cx0, ry, idx):
+        draw_brutal_box(d, [cx0, ry + 2, cx0 + bh, ry + 2 + bh], fill=m_colors[idx],
+                        outline=BLACK, width=2, shadow_offset=(2, 2), radius=6)
+        d.text((cx0 + bh // 2, ry + 2 + bh // 2), str(idx + 1),
+               font=get_font("impact", 18), fill=BLACK, anchor="mm")
+
+    def draw_small_pill(bx0, ry, w, text, fill, font_size):
+        draw_brutal_box(d, [bx0, ry + 2, bx0 + w, ry + 2 + bh], fill=fill,
+                        outline=BLACK, width=2, shadow_offset=(2, 2), radius=6)
+        d.text((bx0 + w // 2, ry + 2 + bh // 2), text,
+               font=get_font("impact", font_size), fill=BLACK, anchor="mm")
+
+    # --- Movies column (left) ---
+    tc_meta_m = data.get("tc", {}).get("meta_movies", {})
     for i in range(5):
-        ry = row_start_y + i * row_height
-        if i < len(top_shows):
-            s_name, s_runtime, ep_count, s_sid = top_shows[i]
+        ry = row_start + i * row_h
+        if i >= len(top_m):
+            continue
+        m_title, m_runtime, m_rate, m_yr, m_mid = top_m[i]
+        rw_count = data.get("rewatch_counts", {}).get(m_title, 0)
 
-            # 1. Rank Badge (Left)
-            badge_box = [M + 24, ry, M + 24 + 32, ry + 32]
-            draw_brutal_box(d, badge_box, fill=colors[i], outline=BLACK, width=2,
+        draw_rank_badge(mov_cx0, ry, i)
+
+        # Right-side stack: [year] [country] [runtime], rewatch icon before year if any
+        rt_x0 = mov_cx1 - runtime_w
+        ct_x1 = rt_x0 - 6
+        ct_x0 = ct_x1 - country_w
+        meta_txt = str(m_yr) if m_yr else ""
+        if meta_txt:
+            f_meta = get_font("impact", 14)
+            tb = d.textbbox((0, 0), meta_txt, font=f_meta)
+            meta_w = max(34, (tb[2] - tb[0]) + 16)
+        else:
+            meta_w = 0
+        meta_x1 = ct_x0 - 6
+        meta_x0 = meta_x1 - meta_w
+        rw_x0 = (meta_x0 - 5 - rw_w) if rw_count > 1 else None
+
+        label_x0 = mov_cx0 + bh + 8
+        lbl_right = (rw_x0 - 6) if rw_x0 is not None else (meta_x0 - 6)
+        lbl_disp = truncate_text(d, m_title, f_lbl, lbl_right - label_x0)
+        d.text((label_x0, ry + 4), lbl_disp, font=f_lbl, fill=BLACK)
+
+        if rw_x0 is not None:
+            draw_brutal_box(d, [rw_x0, ry + 2, rw_x0 + rw_w, ry + 2 + bh],
+                            fill=LIME_TRANSPARENT, outline=BLACK, width=2,
                             shadow_offset=(2, 2), radius=6)
-            d.text((M + 40, ry + 16), str(i + 1), font=get_font("impact", 20), fill=BLACK, anchor="mm")
+            d.text((rw_x0 + rw_w // 2, ry + 2 + bh // 2), chr(0x27F3),
+                   font=get_font("symbols", 18), fill=BLACK, anchor="mm")
 
-            # 2. Show Title + (Total Eps)
-            label = f"{s_name} ({ep_count} Eps)"
-            f_title = get_font("arialb", 22)
-            title_disp = truncate_text(d, label, f_title, max_label_w)
-            d.text((M + 68, ry + 3), title_disp, font=f_title, fill=BLACK)
+        if meta_txt:
+            draw_small_pill(meta_x0, ry, meta_w, meta_txt, YELLOW_TRANSPARENT, 14)
 
-            # 3. Origin Country Code Badge (if available)
-            tc_meta_s = data.get("tc", {}).get("meta_shows", {})
-            s_countries = tc_meta_s.get(str(s_sid), {}).get("countries", [])
-            s_ccode = s_countries[0].upper() if s_countries and s_countries[0] else ""
-            if s_ccode:
-                c_pill_box = [c_badge_x, ry, c_badge_x + c_badge_w, ry + 34]
-                draw_brutal_box(d, c_pill_box, fill=WHITE_TRANSPARENT, outline=BLACK, width=2,
-                                shadow_offset=(3, 3), radius=8)
-                d.text((c_badge_x + c_badge_w // 2, ry + 17), s_ccode,
-                       font=get_font("impact", 18), fill=BLACK, anchor="mm")
+        m_countries = tc_meta_m.get(str(m_mid), {}).get("countries", [])
+        m_ccode = m_countries[0].upper() if m_countries and m_countries[0] else ""
+        if m_ccode:
+            draw_small_pill(ct_x0, ry, country_w, m_ccode, WHITE_TRANSPARENT, 15)
 
-            # 4. Total Runtime (Right Pill)
-            h = s_runtime // 60
-            rem_m = s_runtime % 60
-            runtime_str = f"{h}h {rem_m:02d}m"
-            pill_box = [pill_x0, ry, pill_x0 + pill_w, ry + 34]
-            draw_brutal_box(d, pill_box, fill=colors[i], outline=BLACK, width=2,
-                            shadow_offset=(3, 3), radius=8)
-            d.text((pill_x0 + pill_w // 2, ry + 17), runtime_str,
-                   font=get_font("impact", 21), fill=BLACK, anchor="mm")
+        h = m_runtime // 60
+        rem_m = m_runtime % 60
+        draw_small_pill(rt_x0, ry, runtime_w, f"{h}h {rem_m:02d}m", m_colors[i], 18)
 
-            # Divider line between shows
-            if i < 4 and i < len(top_shows) - 1:
-                d.line([(M + 24, ry + 44), (W - M - 24, ry + 44)], fill=GRAY_BAR, width=2)
+        if i < 4 and i < len(top_m) - 1:
+            d.line([(mov_cx0, ry + 46), (mov_cx1, ry + 46)], fill=GRAY_BAR, width=2)
 
-    # 8. YEARLY MODE: TOP GENRES, TOP STUDIOS & TOP COUNTRIES (3 Columns)
+    # --- Shows column (right) ---
+    tc_meta_s = data.get("tc", {}).get("meta_shows", {})
+    for i in range(5):
+        ry = row_start + i * row_h
+        if i >= len(top_shows):
+            continue
+        s_name, s_runtime, ep_count, s_sid = top_shows[i]
+
+        draw_rank_badge(shw_cx0, ry, i)
+
+        # Right-side stack: [total eps] [country] [runtime]
+        rt_x0 = shw_cx1 - runtime_w
+        ct_x1 = rt_x0 - 6
+        ct_x0 = ct_x1 - country_w
+        meta_txt = f"{ep_count} eps"
+        f_meta = get_font("impact", 13)
+        tb = d.textbbox((0, 0), meta_txt, font=f_meta)
+        meta_w = max(38, (tb[2] - tb[0]) + 14)
+        meta_x1 = ct_x0 - 6
+        meta_x0 = meta_x1 - meta_w
+
+        label_x0 = shw_cx0 + bh + 8
+        lbl_disp = truncate_text(d, s_name, f_lbl, meta_x0 - 6 - label_x0)
+        d.text((label_x0, ry + 4), lbl_disp, font=f_lbl, fill=BLACK)
+
+        draw_small_pill(meta_x0, ry, meta_w, meta_txt, YELLOW_TRANSPARENT, 13)
+
+        s_countries = tc_meta_s.get(str(s_sid), {}).get("countries", [])
+        s_ccode = s_countries[0].upper() if s_countries and s_countries[0] else ""
+        if s_ccode:
+            draw_small_pill(ct_x0, ry, country_w, s_ccode, WHITE_TRANSPARENT, 15)
+
+        h = s_runtime // 60
+        rem_m = s_runtime % 60
+        draw_small_pill(rt_x0, ry, runtime_w, f"{h}h {rem_m:02d}m", m_colors[i], 18)
+
+        if i < 4 and i < len(top_shows) - 1:
+            d.line([(shw_cx0, ry + 46), (shw_cx1, ry + 46)], fill=GRAY_BAR, width=2)
+
+    # 7. YEARLY MODE: TOP CREATORS & TOP STUDIOS (2 columns)
     if is_yearly:
-        b_box = [M, bottom_y, W - M, bottom_y + bottom_h]
-        draw_brutal_box(d, b_box, fill=WHITE_TRANSPARENT, outline=BLACK, width=BORDER,
+        cr_box = [M, creators_y, W - M, creators_y + creators_h]
+        draw_brutal_box(d, cr_box, fill=WHITE_TRANSPARENT, outline=BLACK, width=BORDER,
                         shadow_offset=(8, 8), radius=16)
 
-        inner_x0 = M + 24
-        inner_x1 = W - M - 24
-        inner_w = inner_x1 - inner_x0  # 904 px
-        col_w = inner_w // 3           # 301 px
+        p_inner_x0 = M + 24
+        p_inner_x1 = W - M - 24
+        p_gap = 20
+        p_col_w = (p_inner_x1 - p_inner_x0 - p_gap) // 2
+        p_left_x0 = p_inner_x0
+        p_left_x1 = p_inner_x0 + p_col_w
+        p_right_x0 = p_left_x1 + p_gap
+        p_right_x1 = p_inner_x1
+        p_div_x = (p_left_x1 + p_right_x0) // 2
 
-        div1_x = inner_x0 + col_w      # 389
-        div2_x = inner_x0 + col_w * 2  # 690
-        d.line([(div1_x, bottom_y + 16), (div1_x, bottom_y + bottom_h - 16)], fill=BLACK, width=2)
-        d.line([(div2_x, bottom_y + 16), (div2_x, bottom_y + bottom_h - 16)], fill=BLACK, width=2)
+        d.text((p_left_x0, creators_y + 18), "TOP CREATORS",
+               font=get_font("impact", 28), fill=BLACK)
+        d.text((p_right_x0, creators_y + 18), "TOP STUDIOS",
+               font=get_font("impact", 28), fill=BLACK)
+        d.line([(p_div_x, creators_y + 16), (p_div_x, creators_y + creators_h - 16)],
+               fill=BLACK, width=2)
 
+        people_columns = [
+            (data.get("top_creators", [])[:5], p_left_x0, p_left_x1),
+            (data.get("top_studios", [])[:5], p_right_x0, p_right_x1),
+        ]
+        p_row_start = creators_y + 64
+        p_row_h = 52
+        p_badge_w = 32
+        p_pill_w = 44
+        f_person = get_font("arialb", 20)
+
+        for items, col_x0, col_x1 in people_columns:
+            max_text_w = (col_x1 - col_x0) - p_badge_w - 10 - p_pill_w - 8
+            for i in range(5):
+                ry = p_row_start + i * p_row_h
+                if i >= len(items):
+                    continue
+                name, cnt = items[i]
+
+                badge_box = [col_x0, ry, col_x0 + p_badge_w, ry + p_badge_w]
+                draw_brutal_box(d, badge_box, fill=m_colors[i], outline=BLACK, width=2,
+                                shadow_offset=(2, 2), radius=6)
+                d.text((col_x0 + p_badge_w // 2, ry + p_badge_w // 2), str(i + 1),
+                       font=get_font("impact", 20), fill=BLACK, anchor="mm")
+
+                name_disp = truncate_text(d, name, f_person, max_text_w)
+                d.text((col_x0 + p_badge_w + 10, ry + 3), name_disp, font=f_person, fill=BLACK)
+
+                px = col_x1 - p_pill_w
+                pill_box = [px, ry, px + p_pill_w, ry + 34]
+                draw_brutal_box(d, pill_box, fill=m_colors[i], outline=BLACK, width=2,
+                                shadow_offset=(2, 2), radius=6)
+                d.text((px + p_pill_w // 2, ry + 17), str(cnt),
+                       font=get_font("impact", 20), fill=BLACK, anchor="mm")
+
+                if i < 4 and i < len(items) - 1:
+                    d.line([(col_x0, ry + 44), (col_x1, ry + 44)], fill=GRAY_BAR, width=2)
+
+    # 8. BOTTOM TAXONOMY CARD (3 columns)
+    #    Yearly: Genres / Countries / Release Year (Studios moved to the card above)
+    #    Monthly: Genres / Studios / Countries
+    b_box = [M, bottom_y, W - M, bottom_y + bottom_h]
+    draw_brutal_box(d, b_box, fill=WHITE_TRANSPARENT, outline=BLACK, width=BORDER,
+                    shadow_offset=(8, 8), radius=16)
+
+    inner_x0 = M + 24
+    inner_x1 = W - M - 24
+    inner_w = inner_x1 - inner_x0  # 904 px
+    col_w = inner_w // 3           # 301 px
+
+    div1_x = inner_x0 + col_w      # 389
+    div2_x = inner_x0 + col_w * 2  # 690
+    d.line([(div1_x, bottom_y + 16), (div1_x, bottom_y + bottom_h - 16)], fill=BLACK, width=2)
+    d.line([(div2_x, bottom_y + 16), (div2_x, bottom_y + bottom_h - 16)], fill=BLACK, width=2)
+
+    if is_yearly:
+        columns = [
+            ("TOP GENRES", data.get("top_genres", [])[:5], inner_x0, div1_x - 14),
+            ("TOP COUNTRIES", data.get("top_countries", [])[:5], div1_x + 14, div2_x - 14),
+            ("TOP RELEASE YEAR", data.get("top_release_years", [])[:5], div2_x + 14, inner_x1),
+        ]
+    else:
         columns = [
             ("TOP GENRES", data.get("top_genres", [])[:5], inner_x0, div1_x - 14),
             ("TOP STUDIOS", data.get("top_studios", [])[:5], div1_x + 14, div2_x - 14),
             ("TOP COUNTRIES", data.get("top_countries", [])[:5], div2_x + 14, inner_x1),
         ]
 
-        row_start_b = bottom_y + 64
-        row_h_b = 52
-        pill_w_col = 44
-        badge_w = 32
-        f_item = get_font("arialb", 20)
+    row_start_b = bottom_y + 64
+    row_h_b = 52
+    pill_w_col = 44
+    badge_w = 32
+    f_item = get_font("arialb", 20)
 
-        for col_title, items, c_start, c_end in columns:
-            col_x0 = c_start
-            col_x1 = c_end
-            d.text((col_x0, bottom_y + 20), col_title, font=get_font("impact", 28), fill=BLACK)
+    for col_title, items, c_start, c_end in columns:
+        col_x0 = c_start
+        col_x1 = c_end
+        d.text((col_x0, bottom_y + 20), col_title, font=get_font("impact", 28), fill=BLACK)
 
-            max_text_w = (col_x1 - col_x0) - badge_w - 10 - pill_w_col - 8
+        max_text_w = (col_x1 - col_x0) - badge_w - 10 - pill_w_col - 8
 
-            for i in range(5):
-                ry = row_start_b + i * row_h_b
-                if i < len(items):
-                    name, cnt = items[i]
-                    badge_box = [col_x0, ry, col_x0 + badge_w, ry + badge_w]
-                    draw_brutal_box(d, badge_box, fill=m_colors[i], outline=BLACK, width=2,
-                                    shadow_offset=(2, 2), radius=6)
-                    d.text((col_x0 + 16, ry + 16), str(i + 1),
-                           font=get_font("impact", 20), fill=BLACK, anchor="mm")
+        for i in range(5):
+            ry = row_start_b + i * row_h_b
+            if i < len(items):
+                name, cnt = items[i]
+                badge_box = [col_x0, ry, col_x0 + badge_w, ry + badge_w]
+                draw_brutal_box(d, badge_box, fill=m_colors[i], outline=BLACK, width=2,
+                                shadow_offset=(2, 2), radius=6)
+                d.text((col_x0 + 16, ry + 16), str(i + 1),
+                       font=get_font("impact", 20), fill=BLACK, anchor="mm")
 
-                    item_disp = truncate_text(d, name, f_item, max_text_w)
-                    d.text((col_x0 + badge_w + 10, ry + 3), item_disp, font=f_item, fill=BLACK)
+                item_disp = truncate_text(d, name, f_item, max_text_w)
+                d.text((col_x0 + badge_w + 10, ry + 3), item_disp, font=f_item, fill=BLACK)
 
-                    px = col_x1 - pill_w_col
-                    pill_box = [px, ry, px + pill_w_col, ry + 34]
-                    draw_brutal_box(d, pill_box, fill=m_colors[i], outline=BLACK, width=2,
-                                    shadow_offset=(2, 2), radius=6)
-                    d.text((px + pill_w_col // 2, ry + 17), str(cnt),
-                           font=get_font("impact", 20), fill=BLACK, anchor="mm")
+                px = col_x1 - pill_w_col
+                pill_box = [px, ry, px + pill_w_col, ry + 34]
+                draw_brutal_box(d, pill_box, fill=m_colors[i], outline=BLACK, width=2,
+                                shadow_offset=(2, 2), radius=6)
+                d.text((px + pill_w_col // 2, ry + 17), str(cnt),
+                       font=get_font("impact", 20), fill=BLACK, anchor="mm")
 
-                    if i < 4 and i < len(items) - 1:
-                        d.line([(col_x0, ry + 44), (col_x1, ry + 44)], fill=GRAY_BAR, width=2)
+                if i < 4 and i < len(items) - 1:
+                    d.line([(col_x0, ry + 44), (col_x1, ry + 44)], fill=GRAY_BAR, width=2)
 
     final_img = Image.alpha_composite(canvas, overlay)
     return final_img.convert("RGB")
